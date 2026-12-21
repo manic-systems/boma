@@ -6,27 +6,30 @@ use std::{
    io,
    iter,
    mem::MaybeUninit,
-   num::ParseIntError,
+   num::{
+      NonZeroU8,
+      ParseIntError,
+   },
    ptr,
    str::FromStr,
 };
 
 /// A signal the guest's builder died of, by its Linux number.
 #[derive(Clone, Copy)]
-pub struct Signal(u8);
+pub struct Signal(NonZeroU8);
 
 impl FromStr for Signal {
    type Err = ParseIntError;
 
    fn from_str(number: &str) -> Result<Self, Self::Err> {
-      number.parse().map(Self)
+      number.parse::<NonZeroU8>().map(Self)
    }
 }
 
 impl Signal {
    /// The Darwin equivalent, for signals that kill by default on both.
    const fn darwin(self) -> Option<libc::c_int> {
-      Some(match self.0 {
+      Some(match self.0.get() {
          1 => libc::SIGHUP,
          2 => libc::SIGINT,
          3 => libc::SIGQUIT,
@@ -53,7 +56,7 @@ impl Signal {
 
    /// The shell's status for a process this signal killed.
    pub const fn exit_status(self) -> u8 {
-      128_u8.saturating_add(self.0)
+      128_u8.saturating_add(self.0.get())
    }
 
    /// Kills this process with the same signal, its default action restored
@@ -121,5 +124,26 @@ impl SignalSet {
          0 => Ok(signal),
          code => Err(io::Error::from_raw_os_error(code)),
       }
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use std::num::ParseIntError;
+
+   use crate::signals::Signal;
+
+   #[test]
+   fn parses_signals_and_exit_status() -> Result<(), ParseIntError> {
+      let signal = "9".parse::<Signal>()?;
+      assert_eq!(signal.0.get(), 9);
+      assert_eq!(signal.exit_status(), 137);
+      assert!("0".parse::<Signal>().is_err());
+      assert!("256".parse::<Signal>().is_err());
+      assert!("signal".parse::<Signal>().is_err());
+
+      let max = "255".parse::<Signal>()?;
+      assert_eq!(max.exit_status(), u8::MAX);
+      Ok(())
    }
 }
