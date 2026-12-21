@@ -9,6 +9,11 @@ mod request;
 mod signals;
 
 use std::{
+   fmt::{
+      self,
+      Display,
+      Formatter,
+   },
    fs::{
       self,
       DirBuilder,
@@ -19,6 +24,10 @@ use std::{
    io::{
       self,
       Write,
+   },
+   num::{
+      NonZeroU64,
+      ParseIntError,
    },
    os::unix::fs::{
       DirBuilderExt as _,
@@ -34,6 +43,7 @@ use std::{
       ExitCode,
       Termination,
    },
+   str::FromStr,
    sync::{
       atomic::Ordering,
       mpsc::{
@@ -46,6 +56,7 @@ use std::{
    time::Duration,
 };
 
+use flub::Error;
 use machine::{
    BOOTED,
    Event,
@@ -75,6 +86,37 @@ use request::{
 };
 use signals::SignalSet;
 
+#[derive(Clone, Copy)]
+struct LogLevel(u8);
+
+impl FromStr for LogLevel {
+   type Err = LogLevelError;
+
+   fn from_str(raw: &str) -> Result<Self, Self::Err> {
+      let level = raw.parse().map_err(LogLevelError::Invalid)?;
+
+      if level > 8 {
+         return Err(LogLevelError::OutOfRange(level));
+      }
+
+      Ok(Self(level))
+   }
+}
+
+impl Display for LogLevel {
+   fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+      Display::fmt(&self.0, formatter)
+   }
+}
+
+#[derive(Debug, Error)]
+enum LogLevelError {
+   #[error("invalid log level")]
+   Invalid(#[source] ParseIntError),
+   #[error("log level must be in 0..=8, got {0}")]
+   OutOfRange(u8),
+}
+
 #[derive(Parse)]
 struct Arguments {
    /// the guest's uncompressed kernel Image.
@@ -85,16 +127,16 @@ struct Arguments {
    initrd:          PathBuf,
    /// guest memory in MiB.
    #[pound(long, default = 8192)]
-   memory:          u64,
+   memory:          NonZeroU64,
    /// guest CPUs, instead of the build's cores setting.
    #[pound(long)]
    cpus:            Option<u32>,
    /// the guest kernel's console log level.
    #[pound(long, default = 4)]
-   loglevel:        u8,
+   loglevel:        LogLevel,
    /// seconds the guest kernel may take to reach init.
    #[pound(long, default = 30)]
-   boot_timeout:    u64,
+   boot_timeout:    NonZeroU64,
    /// give builds /dev/kvm through nested virtualization where supported.
    #[pound(long)]
    kvm:             bool,
@@ -256,10 +298,11 @@ impl MacLease {
 
 /// A validated guest and the host state that must outlive it.
 struct Ready {
-   prepared: Prepared,
-   sandbox:  Sandbox,
-   _scratch: Option<Scratch>,
-   _lease:   Option<MacLease>,
+   prepared:    Prepared,
+   sandbox:     Sandbox,
+   kvm_warning: bool,
+   _scratch:    Option<Scratch>,
+   _lease:      Option<MacLease>,
 }
 
 impl Ready {
@@ -267,13 +310,6 @@ impl Ready {
       let build = Build::load(&arguments.build)?;
       let network = build.networked()?;
       let kvm = arguments.kvm && nested_supported();
-
-      if arguments.kvm && !kvm {
-         writeln!(
-            io::stderr(),
-            "nested virtualization is unsupported here, builds get no /dev/kvm"
-         )?;
-      }
 
       let mut paths = arguments.sandbox_path;
       paths.extend(closure_paths(&arguments.sandbox_closure)?);
@@ -302,13 +338,13 @@ impl Ready {
          initrd: arguments.initrd,
          cmdline,
          cpus: clamp_cpus(arguments.cpus.map_or_else(|| build.cores(), Ok)?),
-         memory: clamp_memory(arguments.memory.saturating_mul(1 << 20)),
+         memory: clamp_memory(arguments.memory.get().saturating_mul(1 << 20)),
          store: build.real_store_dir,
          top: build.top_tmp_dir,
          system: build.system,
          network: lease.as_ref().map(|lease| lease.address),
          nested: kvm,
-         boot: Duration::from_secs(arguments.boot_timeout),
+         boot: Duration::from_secs(arguments.boot_timeout.get()),
          scratch: scratch_path,
          sockets: arguments.socket,
       };
@@ -316,6 +352,7 @@ impl Ready {
       Ok(Self {
          prepared: machine::prepare(plan)?,
          sandbox,
+         kvm_warning: arguments.kvm && !kvm,
          _scratch: scratch,
          _lease: lease,
       })
@@ -324,8 +361,22 @@ impl Ready {
    /// Writes sandbox.json and boots the guest. The scratch disk and the MAC
    /// lease go with `self` once the guest is gone.
    fn run(self, events: &Sender<Event>, received: &Receiver<Event>) -> Result<Outcome, Failure> {
-      self.sandbox.write().map_err(Failure::Setup)?;
-      self.prepared.run(events, received)
+      let kvm_warning = self.kvm_warning;
+      let sandbox = self.sandbox;
+      let prepared = self.prepared;
+      let result = sandbox
+         .write()
+         .map_err(Failure::Setup)
+         .and_then(|()| prepared.run(events, received));
+
+      if kvm_warning && BOOTED.load(Ordering::Relaxed) {
+         let _gone = writeln!(
+            io::stderr(),
+            "nested virtualization is unsupported here, builds get no /dev/kvm"
+         );
+      }
+
+      result
    }
 }
 
@@ -385,4 +436,45 @@ fn run() -> Result<Outcome, Failure> {
 
 fn main() -> Ending {
    Ending(run())
+}
+
+#[cfg(test)]
+mod tests {
+   use std::io;
+
+   use misstep::Report;
+
+   use crate::write_setup_error;
+
+   #[test]
+   fn setup_error_uses_aligned_framing() -> io::Result<()> {
+      fn number(value: usize) -> [u8; 8] {
+         (value as u64).to_le_bytes()
+      }
+
+      fn string(text: &str) -> Vec<u8> {
+         let mut bytes = number(text.len()).to_vec();
+         bytes.extend(text.as_bytes());
+         bytes.resize(bytes.len().next_multiple_of(8), 0);
+         bytes
+      }
+
+      let report = Report::msg("failure").context("setting up the guest");
+      let mut bytes = Vec::new();
+      write_setup_error(&report, &mut bytes)?;
+
+      let mut expected = b"\x01\n".to_vec();
+      expected.extend(string("Error"));
+      expected.extend(number(0));
+      expected.extend(string(""));
+      expected.extend(string("failure"));
+      expected.extend(number(0));
+      expected.extend(number(1));
+      expected.extend(number(0));
+      expected.extend(string("setting up the guest"));
+
+      assert_eq!(bytes, expected);
+      assert_eq!(bytes.len() % 8, 2);
+      Ok(())
+   }
 }
