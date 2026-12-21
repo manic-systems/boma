@@ -60,7 +60,9 @@ Networked builds also get `ip=dhcp` on the kernel command line and a DNS relay o
 
 Each `--socket` path is listed in `sandbox.json` under `sockets` with a vsock port, counting up from
 1024. The guest should listen on the same path and pass each connection through to that port, where
-boma connects it to the host's socket.
+boma connects it to the host's socket. When Nix sets `NIX_REMOTE=unix://<tmpDirInSandbox>/...` (as
+for `builder-rpc-v0`), boma appends that socket automatically too, mapping it to the host's build
+directory and stripping `add-build-files` from the daemon feature handshake.
 
 ## License
 

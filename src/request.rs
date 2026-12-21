@@ -32,7 +32,11 @@ use serde::{
    Serialize,
 };
 
-use crate::relay::SOCKET_PORT_BASE;
+use crate::relay::{
+   Mode,
+   SOCKET_PORT_BASE,
+   Target,
+};
 
 /// The external-builders protocol revision this program speaks.
 #[derive(Deserialize)]
@@ -141,13 +145,52 @@ impl Build {
          .erase()
    }
 
+   /// The `builder-rpc-v0` daemon socket Nix puts in `tmpDir` and points
+   /// `NIX_REMOTE` at as `unix://<tmpDirInSandbox>/...`.
+   pub fn rpc_socket(&self) -> Result<Option<SocketForward>> {
+      let Some(remote) = self.env.get("NIX_REMOTE") else {
+         return Ok(None);
+      };
+
+      let Some(raw) = remote.strip_prefix("unix://") else {
+         return Ok(None);
+      };
+
+      let path = raw.split_once('?').map_or(raw, |(path, _query)| path);
+      let Ok(guest) = path.parse::<AbsolutePath>() else {
+         return Ok(None);
+      };
+
+      let Ok(relative) = guest.strip_prefix(&self.tmp_dir_in_sandbox) else {
+         return Ok(None);
+      };
+
+      if relative
+         .components()
+         .any(|part| matches!(part, Component::ParentDir))
+      {
+         return Ok(None);
+      }
+
+      let host = AbsolutePath::try_from(self.tmp_dir.join(relative))
+         .with_context(|| format!("builder RPC socket for NIX_REMOTE={remote}"))?;
+
+      Ok(Some(SocketForward {
+         guest,
+         target: Target {
+            path: host,
+            mode: Mode::NixRpc,
+         },
+      }))
+   }
+
    /// Resolves the guest's sandbox paths, staging every source outside the
    /// store under the build's top directory, the only other host directory
    /// the guest sees.
    pub fn stage(
       &self,
       paths: &[SandboxPath],
-      sockets: &[AbsolutePath],
+      sockets: &[SocketForward],
       network: bool,
       kvm: bool,
    ) -> Result<Sandbox> {
@@ -177,28 +220,28 @@ impl Build {
 
       let mut bound = BTreeSet::new();
 
-      for path in sockets {
+      for socket in sockets {
          ensure!(
-            bound.insert(path),
+            bound.insert(&socket.guest),
             "socket path {} is given twice",
-            path.display()
+            socket.guest.display()
          );
 
-         let metadata =
-            fs::metadata(path).with_context(|| format!("reading the socket {}", path.display()))?;
+         let metadata = fs::metadata(&socket.target.path)
+            .with_context(|| format!("reading the socket {}", socket.target.path.display()))?;
          ensure!(
             metadata.file_type().is_socket(),
             "socket path {} is not a socket",
-            path.display()
+            socket.target.path.display()
          );
       }
 
       let sockets = sockets
          .iter()
          .zip(SOCKET_PORT_BASE..)
-         .map(|(path, port)| {
+         .map(|(socket, port)| {
             Forwarded {
-               path: path.clone(),
+               path: socket.guest.clone(),
                port,
             }
          })
@@ -363,18 +406,30 @@ pub fn closure_paths(files: &[PathBuf]) -> Result<Vec<SandboxPath>> {
 #[serde(transparent)]
 pub struct AbsolutePath(PathBuf);
 
-impl FromStr for AbsolutePath {
-   type Err = NotAbsolute;
+impl TryFrom<PathBuf> for AbsolutePath {
+   type Error = NotAbsolute;
 
-   fn from_str(raw: &str) -> Result<Self, NotAbsolute> {
-      let path = PathBuf::from(raw);
-
+   fn try_from(path: PathBuf) -> Result<Self, NotAbsolute> {
       if !path.is_absolute() {
          return Err(NotAbsolute);
       }
 
       Ok(Self(path))
    }
+}
+
+impl FromStr for AbsolutePath {
+   type Err = NotAbsolute;
+
+   fn from_str(raw: &str) -> Result<Self, NotAbsolute> {
+      Self::try_from(PathBuf::from(raw))
+   }
+}
+
+/// One forwarded socket's guest path and the host socket backing it.
+pub struct SocketForward {
+   pub guest:  AbsolutePath,
+   pub target: Target,
 }
 
 impl AsRef<Path> for AbsolutePath {
@@ -466,14 +521,20 @@ mod tests {
       },
    };
 
-   use misstep::Result;
+   use misstep::{
+      Result,
+      bail,
+   };
 
-   use crate::request::{
-      AbsolutePath,
-      Build,
-      SandboxPath,
-      System,
-      Version,
+   use crate::{
+      relay::Mode,
+      request::{
+         AbsolutePath,
+         Build,
+         SandboxPath,
+         System,
+         Version,
+      },
    };
 
    static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
@@ -572,6 +633,30 @@ mod tests {
       let sandbox = build.stage(&paths, &[], false, false)?;
       assert_eq!(sandbox.paths.len(), 1);
       assert_eq!(sandbox.paths[0].source, source);
+
+      build.env.insert(
+         String::from("NIX_REMOTE"),
+         String::from("unix:///sandbox/.nix-socket"),
+      );
+      let rpc = build.rpc_socket()?;
+      let Some(rpc) = rpc else {
+         bail!("expected builder RPC socket");
+      };
+      assert_eq!(&*rpc.guest, Path::new("/sandbox/.nix-socket"));
+      assert_eq!(&*rpc.target.path, build.tmp_dir.join(".nix-socket"));
+      assert_eq!(rpc.target.mode, Mode::NixRpc);
+
+      build.env.insert(
+         String::from("NIX_REMOTE"),
+         String::from("local?root=/sandbox/store"),
+      );
+      assert!(build.rpc_socket()?.is_none());
+
+      build.env.insert(
+         String::from("NIX_REMOTE"),
+         String::from("unix:///outside/.nix-socket"),
+      );
+      assert!(build.rpc_socket()?.is_none());
 
       Ok(())
    }

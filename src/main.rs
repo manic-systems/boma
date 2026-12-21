@@ -77,11 +77,16 @@ use misstep::{
    install_panic_hook,
 };
 use pound::Parse;
+use relay::{
+   Mode,
+   Target,
+};
 use request::{
    AbsolutePath,
    Build,
    Sandbox,
    SandboxPath,
+   SocketForward,
    closure_paths,
 };
 use signals::SignalSet;
@@ -313,7 +318,26 @@ impl Ready {
 
       let mut paths = arguments.sandbox_path;
       paths.extend(closure_paths(&arguments.sandbox_closure)?);
-      let sandbox = build.stage(&paths, &arguments.socket, network, kvm)?;
+
+      let mut sockets = arguments
+         .socket
+         .into_iter()
+         .map(|path| {
+            SocketForward {
+               guest:  path.clone(),
+               target: Target {
+                  path,
+                  mode: Mode::Raw,
+               },
+            }
+         })
+         .collect::<Vec<SocketForward>>();
+
+      if let Some(rpc) = build.rpc_socket()? {
+         sockets.push(rpc);
+      }
+
+      let sandbox = build.stage(&paths, &sockets, network, kvm)?;
 
       let scratch_path = (arguments.scratch > 0).then(|| build.top_tmp_dir.join("scratch.img"));
 
@@ -346,7 +370,7 @@ impl Ready {
          nested: kvm,
          boot: Duration::from_secs(arguments.boot_timeout.get()),
          scratch: scratch_path,
-         sockets: arguments.socket,
+         sockets: sockets.into_iter().map(|socket| socket.target).collect(),
       };
 
       Ok(Self {

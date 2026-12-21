@@ -122,12 +122,10 @@ use crate::{
    },
    relay::{
       SOCKET_PORT_BASE,
+      Target,
       forward,
    },
-   request::{
-      AbsolutePath,
-      System,
-   },
+   request::System,
    signals::Signal,
 };
 
@@ -287,7 +285,7 @@ pub struct Plan {
    pub nested:  bool,
    pub boot:    Duration,
    pub scratch: Option<PathBuf>,
-   pub sockets: Vec<AbsolutePath>,
+   pub sockets: Vec<Target>,
 }
 
 /// A value touched only on the machine's queue.
@@ -311,9 +309,9 @@ impl<T> Confined<T> {
 struct Ivars {
    events:   Sender<Event>,
    next_seq: AtomicU64,
-   /// Each forwarded socket's host path, listening on its index past
+   /// Each forwarded socket's host target, listening on its index past
    /// [`SOCKET_PORT_BASE`].
-   sockets:  Vec<AbsolutePath>,
+   sockets:  Vec<Target>,
 }
 
 define_class!(
@@ -368,13 +366,13 @@ define_class!(
             .checked_sub(SOCKET_PORT_BASE)
             .and_then(|index| self.ivars().sockets.get(usize::try_from(index).ok()?));
 
-         if let Some(path) = forwarded {
+         if let Some(target) = forwarded {
             if fd < 0 {
                return Bool::NO;
             }
 
             // SAFETY: fd is a fresh socket descriptor nothing else owns.
-            let spawned = forward(unsafe { UnixStream::from_raw_fd(fd) }, path.clone());
+            let spawned = forward(unsafe { UnixStream::from_raw_fd(fd) }, target.clone());
             return if spawned { Bool::YES } else { Bool::NO };
          }
 
@@ -429,7 +427,7 @@ define_class!(
 );
 
 impl Observer {
-   fn new(events: Sender<Event>, sockets: Vec<AbsolutePath>) -> Retained<Self> {
+   fn new(events: Sender<Event>, sockets: Vec<Target>) -> Retained<Self> {
       let this = Self::alloc().set_ivars(Ivars {
          events,
          next_seq: AtomicU64::new(0),
@@ -654,7 +652,7 @@ pub struct Prepared {
    config:  Retained<VZVirtualMachineConfiguration>,
    boot:    Duration,
    dns:     bool,
-   sockets: Vec<AbsolutePath>,
+   sockets: Vec<Target>,
 }
 
 impl Prepared {
