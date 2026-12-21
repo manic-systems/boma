@@ -2,8 +2,15 @@ use std::{
    env,
    ffi::c_void,
    fs,
-   os::unix::process::CommandExt as _,
-   path::Path,
+   io::Write as _,
+   os::unix::{
+      fs::OpenOptionsExt as _,
+      process::CommandExt as _,
+   },
+   path::{
+      Path,
+      PathBuf,
+   },
    process::{
       self,
       Command,
@@ -23,6 +30,29 @@ use objc2_foundation::NSString;
 const KEY: &str = "com.apple.security.virtualization";
 const ENTITLEMENTS: &str = include_str!("entitlements.plist");
 const RESIGNED: &str = "BOMA_RESIGNED";
+
+struct RemoveOnDrop<'path> {
+   path:  &'path Path,
+   armed: bool,
+}
+
+impl<'path> RemoveOnDrop<'path> {
+   const fn new(path: &'path Path) -> Self {
+      Self { path, armed: true }
+   }
+
+   const fn disarm(&mut self) {
+      self.armed = false;
+   }
+}
+
+impl Drop for RemoveOnDrop<'_> {
+   fn drop(&mut self) {
+      if self.armed {
+         let _gone = fs::remove_file(self.path);
+      }
+   }
+}
 
 #[expect(
    unsafe_code,
@@ -119,7 +149,9 @@ pub fn ensure() -> Result<()> {
 /// Signs a copy and renames it over, since re-signing a running binary in place
 /// gets it killed.
 fn resign(exe: &Path) -> Result<()> {
-   let staged = exe.with_extension("signing");
+   let mut staged_name = exe.as_os_str().to_os_string();
+   staged_name.push(format!(".signing.{}", process::id()));
+   let staged = PathBuf::from(staged_name);
 
    let plist = env::temp_dir().join(format!(
       "{}-{}.entitlements",
@@ -127,27 +159,45 @@ fn resign(exe: &Path) -> Result<()> {
       process::id()
    ));
 
-   fs::write(&plist, ENTITLEMENTS).with_context(|| format!("writing {}", plist.display()))?;
+   let mut file = fs::OpenOptions::new()
+      .write(true)
+      .create_new(true)
+      .mode(0o600)
+      .open(&plist)
+      .with_context(|| format!("creating {}", plist.display()))?;
+   let _plist_guard = RemoveOnDrop::new(&plist);
+
+   file
+      .write_all(ENTITLEMENTS.as_bytes())
+      .with_context(|| format!("writing {}", plist.display()))?;
+   drop(file);
+
+   let mut staged_guard = RemoveOnDrop::new(&staged);
 
    fs::copy(exe, &staged)
       .with_context(|| format!("copying {} to {}", exe.display(), staged.display()))?;
 
-   let status = Command::new("/usr/bin/codesign")
+   let output = Command::new("/usr/bin/codesign")
       .args(["--force", "--sign", "-", "--entitlements"])
       .arg(&plist)
       .arg(&staged)
-      .status()
-      .context("running codesign");
+      .output()
+      .context("running codesign")?;
 
-   let _gone = fs::remove_file(&plist);
+   if !output.status.success() {
+      let stderr = String::from_utf8_lossy(&output.stderr);
+      let message = stderr.trim();
 
-   if !status?.success() {
-      let _gone = fs::remove_file(&staged);
-      bail!("codesign could not sign {}", staged.display());
+      if message.is_empty() {
+         bail!("codesign could not sign {}", staged.display());
+      }
+
+      bail!("codesign could not sign {}: {message}", staged.display());
    }
 
    fs::rename(&staged, exe)
       .with_context(|| format!("replacing {} with {}", exe.display(), staged.display()))?;
+   staged_guard.disarm();
 
    Ok(())
 }
