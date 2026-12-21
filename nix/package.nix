@@ -41,7 +41,7 @@ rustPlatform.buildRustPackage {
     inherit (cargoTOML) description;
     license = lib.licenses.eupl12;
     maintainers = with lib.maintainers; [ amaanq ];
-    platforms = lib.platforms.darwin;
+    platforms = [ "aarch64-darwin" ];
     mainProgram = cargoTOML.name;
   };
 }
