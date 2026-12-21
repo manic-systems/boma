@@ -8,6 +8,7 @@
 )]
 
 use std::{
+   collections::BTreeSet,
    fmt::{
       self,
       Display,
@@ -18,6 +19,7 @@ use std::{
       self,
       Read as _,
    },
+   num::ParseIntError,
    os::{
       fd::FromRawFd as _,
       unix::net::UnixStream,
@@ -30,9 +32,11 @@ use std::{
    sync::{
       atomic::{
          AtomicBool,
+         AtomicU64,
          Ordering,
       },
       mpsc::{
+         self,
          Receiver,
          RecvTimeoutError,
          Sender,
@@ -137,6 +141,7 @@ pub static BOOTED: AtomicBool = AtomicBool::new(false);
 
 /// How long a status already being sent may trail the guest's power off.
 const STATUS_GRACE: Duration = Duration::from_secs(2);
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How the guest's builder ended.
 #[derive(Clone, Copy)]
@@ -152,23 +157,50 @@ pub enum Message {
    Finished(Outcome),
 }
 
+#[derive(Debug, Error)]
+pub enum MessageError {
+   #[error("guest sent a malformed status {line:?}")]
+   Malformed {
+      line:  String,
+      #[source]
+      cause: ParseIntError,
+   },
+   #[error("guest sent a malformed status {0:?}")]
+   Unknown(String),
+}
+
 impl FromStr for Message {
-   type Err = Report;
+   type Err = MessageError;
 
    fn from_str(line: &str) -> Result<Self, Self::Err> {
-      let bad = || format!("guest sent a malformed status {line:?}");
       let line = line.trim_end();
 
       if line == "boot" {
          return Ok(Self::Boot);
       }
 
-      let (kind, number) = line.split_once(' ').with_context(bad)?;
+      let Some((kind, number)) = line.split_once(' ') else {
+         return Err(MessageError::Unknown(line.to_owned()));
+      };
 
       let outcome = match kind {
-         "exit" => number.parse().map(Outcome::Exit).with_context(bad)?,
-         "signal" => number.parse().map(Outcome::Signal).with_context(bad)?,
-         _ => return Err(Report::msg(bad())),
+         "exit" => {
+            number.parse().map(Outcome::Exit).map_err(|cause| {
+               MessageError::Malformed {
+                  line: line.to_owned(),
+                  cause,
+               }
+            })?
+         },
+         "signal" => {
+            number.parse().map(Outcome::Signal).map_err(|cause| {
+               MessageError::Malformed {
+                  line: line.to_owned(),
+                  cause,
+               }
+            })?
+         },
+         _ => return Err(MessageError::Unknown(line.to_owned())),
       };
 
       Ok(Self::Finished(outcome))
@@ -211,8 +243,8 @@ impl From<Retained<NSError>> for FrameworkError {
 /// What the main thread waits on.
 pub enum Event {
    Started(Option<FrameworkError>),
-   Connected,
-   Message(Result<Message>),
+   Connected(u64),
+   Message(u64, Result<Message>),
    Stopped(Option<FrameworkError>),
    Interrupted(i32),
 }
@@ -277,10 +309,11 @@ impl<T> Confined<T> {
 }
 
 struct Ivars {
-   events:  Sender<Event>,
+   events:   Sender<Event>,
+   next_seq: AtomicU64,
    /// Each forwarded socket's host path, listening on its index past
    /// [`SOCKET_PORT_BASE`].
-   sockets: Vec<AbsolutePath>,
+   sockets:  Vec<AbsolutePath>,
 }
 
 define_class!(
@@ -327,8 +360,8 @@ define_class!(
             }
 
             // SAFETY: fd is a fresh socket descriptor nothing else owns.
-            relay(unsafe { UnixStream::from_raw_fd(fd) });
-            return Bool::YES;
+            let spawned = relay(unsafe { UnixStream::from_raw_fd(fd) });
+            return if spawned { Bool::YES } else { Bool::NO };
          }
 
          let forwarded = port
@@ -341,16 +374,19 @@ define_class!(
             }
 
             // SAFETY: fd is a fresh socket descriptor nothing else owns.
-            forward(unsafe { UnixStream::from_raw_fd(fd) }, path.clone());
-            return Bool::YES;
+            let spawned = forward(unsafe { UnixStream::from_raw_fd(fd) }, path.clone());
+            return if spawned { Bool::YES } else { Bool::NO };
          }
+
+         let seq = self.ivars().next_seq.fetch_add(1, Ordering::Relaxed);
 
          if fd < 0 {
             let error = Report::new(io::Error::last_os_error());
 
-            self.send(Event::Message(Err(
-               error.context("taking the status connection"),
-            )));
+            self.send(Event::Message(
+               seq,
+               Err(error.context("taking the status connection")),
+            ));
 
             return Bool::NO;
          }
@@ -358,9 +394,13 @@ define_class!(
          // SAFETY: fd is a fresh descriptor nothing else owns.
          let mut stream = unsafe { File::from_raw_fd(fd) };
          let events = self.ivars().events.clone();
-         self.send(Event::Connected);
+         let (start_tx, start_rx) = mpsc::channel();
 
-         thread::spawn(move || {
+         match thread::Builder::new().spawn(move || {
+            if start_rx.recv().is_err() {
+               return;
+            }
+
             let mut line = String::new();
 
             let status = stream
@@ -369,19 +409,32 @@ define_class!(
                .read_to_string(&mut line)
                .context("reading the guest status")
                .erase()
-               .and_then(|_| line.parse());
+               .and_then(|_| line.parse().map_err(Report::new));
 
-            let _gone = events.send(Event::Message(status));
-         });
-
-         Bool::YES
+            let _gone = events.send(Event::Message(seq, status));
+         }) {
+            Ok(_reader) => {
+               self.send(Event::Connected(seq));
+               let _started = start_tx.send(());
+               Bool::YES
+            },
+            Err(error) => {
+               let error = Report::new(error).context("starting the status reader");
+               let _gone = self.ivars().events.send(Event::Message(seq, Err(error)));
+               Bool::NO
+            },
+         }
       }
    }
 );
 
 impl Observer {
    fn new(events: Sender<Event>, sockets: Vec<AbsolutePath>) -> Retained<Self> {
-      let this = Self::alloc().set_ivars(Ivars { events, sockets });
+      let this = Self::alloc().set_ivars(Ivars {
+         events,
+         next_seq: AtomicU64::new(0),
+         sockets,
+      });
       // SAFETY: NSObject's init on a freshly allocated subclass instance.
       unsafe { msg_send![super(this), init] }
    }
@@ -611,6 +664,12 @@ impl Prepared {
       events: &Sender<Event>,
       received: &Receiver<Event>,
    ) -> Result<Outcome, Failure> {
+      if let Ok(Event::Interrupted(signal)) = received.try_recv() {
+         return Err(Failure::Setup(Report::msg(format!(
+            "stopped the machine on signal {signal}"
+         ))));
+      }
+
       let queue = DispatchQueue::new("machine", None);
       let observer = Observer::new(events.clone(), self.sockets);
 
@@ -673,14 +732,41 @@ impl Prepared {
 }
 
 /// Hard-stops the machine, for a guest that will not power off by itself.
-fn halt(queue: &DispatchQueue, machine: &VZVirtualMachine) {
+fn halt(
+   queue: &DispatchQueue,
+   machine: &VZVirtualMachine,
+   received: &Receiver<Event>,
+   started: bool,
+) {
+   if !started {
+      let deadline = Instant::now() + Duration::from_secs(2);
+
+      while let Ok(event) =
+         received.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+      {
+         if matches!(event, Event::Started(_) | Event::Stopped(_)) {
+            break;
+         }
+      }
+   }
+
    let held = Confined(machine);
+   let (stopped_tx, stopped_rx) = mpsc::channel();
 
    queue.exec_sync(move || {
       let machine = held.into_inner();
-      // SAFETY: on the machine's queue, stopping a started machine.
-      unsafe { machine.stopWithCompletionHandler(&RcBlock::new(|_: *mut NSError| {})) };
+
+      // SAFETY: canStop is queried on the machine's queue.
+      if unsafe { machine.canStop() } {
+         let stopped = RcBlock::new(move |_: *mut NSError| {
+            let _gone = stopped_tx.send(());
+         });
+         // SAFETY: stopping a machine in a stoppable state.
+         unsafe { machine.stopWithCompletionHandler(&stopped) };
+      }
    });
+
+   let _stopped = stopped_rx.recv_timeout(STOP_TIMEOUT);
 }
 
 /// Waits for power off, and treats a second `boot` as a kernel panic since
@@ -692,17 +778,20 @@ fn wait(
    boot: Duration,
 ) -> Result<Outcome> {
    let start = Instant::now();
-   let mut pending = 0_usize;
+   let mut pending = BTreeSet::new();
+   let mut finished_seq = None;
    let mut outcome = None;
+   let mut booted = false;
+   let mut started = false;
 
    let stopped = loop {
-      let event = if BOOTED.load(Ordering::Relaxed) {
+      let event = if booted {
          received.recv().context("lost the machine's events")?
       } else {
          match received.recv_timeout(boot.saturating_sub(start.elapsed())) {
             Ok(event) => event,
             Err(RecvTimeoutError::Timeout) => {
-               halt(queue, machine);
+               halt(queue, machine, received, started);
                bail!("the guest did not reach init within {} s", boot.as_secs());
             },
             Err(RecvTimeoutError::Disconnected) => bail!("lost the machine's events"),
@@ -710,27 +799,42 @@ fn wait(
       };
 
       match event {
-         Event::Started(None) => {},
+         Event::Started(None) => started = true,
          Event::Started(Some(error)) => {
             bail!(Report::new(error).context("starting the machine"))
          },
-         Event::Connected => pending += 1,
-         Event::Message(message) => {
-            pending = pending.saturating_sub(1);
+         Event::Connected(seq) => {
+            let _inserted = pending.insert(seq);
+         },
+         Event::Message(seq, message) => {
+            let _removed = pending.remove(&seq);
 
             match message {
-               Ok(Message::Boot) if outcome.is_some() => {
-                  halt(queue, machine);
-                  break None;
+               Ok(Message::Boot) if !booted => {
+                  if finished_seq.is_some_and(|finished| seq > finished) {
+                     halt(queue, machine, received, started);
+                     break None;
+                  }
+
+                  booted = true;
+                  BOOTED.store(true, Ordering::Relaxed);
                },
-               Ok(Message::Boot) if BOOTED.load(Ordering::Relaxed) => {
-                  halt(queue, machine);
+               Ok(Message::Boot) => {
+                  halt(queue, machine, received, started);
+
+                  if outcome.is_some() {
+                     break None;
+                  }
+
                   bail!("the guest rebooted, likely a kernel panic");
                },
-               Ok(Message::Boot) => BOOTED.store(true, Ordering::Relaxed),
-               Ok(Message::Finished(finished)) => outcome = Some(Ok(finished)),
-               Err(error) if !BOOTED.load(Ordering::Relaxed) => {
-                  halt(queue, machine);
+               Ok(Message::Finished(finished)) => {
+                  BOOTED.store(true, Ordering::Relaxed);
+                  finished_seq = Some(finished_seq.map_or(seq, |previous| previous.max(seq)));
+                  outcome = Some(Ok(finished));
+               },
+               Err(error) if !booted && seq == 0 => {
+                  halt(queue, machine, received, started);
                   return Err(error);
                },
                Err(error) => outcome = Some(Err(error)),
@@ -738,7 +842,7 @@ fn wait(
          },
          Event::Stopped(error) => break error,
          Event::Interrupted(signal) => {
-            halt(queue, machine);
+            halt(queue, machine, received, started);
             bail!("stopped the machine on signal {signal}");
          },
       }
@@ -748,11 +852,44 @@ fn wait(
       bail!(Report::new(error).context("the machine stopped with an error"));
    }
 
-   while pending > 0 && outcome.is_none() {
-      match received.recv_timeout(STATUS_GRACE) {
-         Ok(Event::Message(Ok(Message::Finished(finished)))) => outcome = Some(Ok(finished)),
-         Ok(Event::Message(Err(error))) => outcome = Some(Err(error)),
-         Ok(Event::Message(Ok(Message::Boot))) => pending = pending.saturating_sub(1),
+   let deadline = Instant::now() + STATUS_GRACE;
+
+   while !pending.is_empty() && (outcome.is_none() || (!booted && matches!(&outcome, Some(Err(_)))))
+   {
+      match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+         Ok(Event::Message(seq, Ok(Message::Finished(finished)))) => {
+            let _removed = pending.remove(&seq);
+            BOOTED.store(true, Ordering::Relaxed);
+            finished_seq = Some(finished_seq.map_or(seq, |previous| previous.max(seq)));
+            outcome = Some(Ok(finished));
+         },
+         Ok(Event::Message(seq, Err(error))) => {
+            let _removed = pending.remove(&seq);
+            outcome = Some(Err(error));
+         },
+         Ok(Event::Message(seq, Ok(Message::Boot))) => {
+            let _removed = pending.remove(&seq);
+
+            if !booted {
+               if finished_seq.is_some_and(|finished| seq > finished) {
+                  break;
+               }
+
+               booted = true;
+               BOOTED.store(true, Ordering::Relaxed);
+
+               if outcome.is_some() {
+                  break;
+               }
+            } else if outcome.is_some() {
+               break;
+            } else {
+               bail!("the guest rebooted, likely a kernel panic");
+            }
+         },
+         Ok(Event::Connected(seq)) => {
+            let _inserted = pending.insert(seq);
+         },
          Ok(_) => {},
          Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
       }
@@ -771,4 +908,33 @@ fn events_block(events: Sender<Event>) -> RcBlock<dyn Fn(*mut NSError)> {
       let error = unsafe { error.as_ref() }.map(FrameworkError::from);
       let _gone = events.send(Event::Started(error));
    })
+}
+
+#[cfg(test)]
+mod tests {
+   use crate::machine::{
+      MacAddress,
+      Message,
+      Outcome,
+   };
+
+   #[test]
+   fn parses_guest_status_and_formats_mac() {
+      assert!(matches!("boot\n".parse::<Message>(), Ok(Message::Boot)));
+      assert!(matches!(
+         "exit 7\n".parse::<Message>(),
+         Ok(Message::Finished(Outcome::Exit(7)))
+      ));
+      assert!(matches!(
+         "signal 9".parse::<Message>(),
+         Ok(Message::Finished(Outcome::Signal(signal))) if signal.exit_status() == 137
+      ));
+      assert!("exit nope".parse::<Message>().is_err());
+      assert!("signal 0".parse::<Message>().is_err());
+      assert!("unknown 1".parse::<Message>().is_err());
+      assert!("boot extra".parse::<Message>().is_err());
+
+      let address = MacAddress::from([0x02, 0x00, 0xAB, 0xCD, 0xEF, 0x01]);
+      assert_eq!(address.to_string(), "02:00:ab:cd:ef:01");
+   }
 }
