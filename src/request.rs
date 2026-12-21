@@ -9,6 +9,7 @@ use std::{
    ops::Deref,
    os::unix::fs::FileTypeExt as _,
    path::{
+      Component,
       Path,
       PathBuf,
    },
@@ -84,7 +85,7 @@ struct Attrs {
    #[serde(rename = "outputHash")]
    output_hash: Option<String>,
    #[serde(rename = "__impure", default)]
-   impure:      bool,
+   impure:      Option<bool>,
 }
 
 impl Build {
@@ -124,7 +125,7 @@ impl Build {
       let attrs = serde_json::from_slice::<Attrs>(&text)
          .with_context(|| format!("parsing {}", file.display()))?;
 
-      Ok(attrs.output_hash.is_some_and(|hash| !hash.is_empty()) || attrs.impure)
+      Ok(attrs.output_hash.is_some_and(|hash| !hash.is_empty()) || attrs.impure.unwrap_or(false))
    }
 
    /// `NIX_BUILD_CORES`, where 0 asks for every core.
@@ -154,11 +155,12 @@ impl Build {
       let mut seen = BTreeSet::new();
 
       for (index, path) in paths.iter().enumerate() {
-         if !seen.insert(&path.target) {
+         if seen.contains(&path.target) {
             continue;
          }
 
          if let Some(source) = self.resolve(&path.source, path.optional, &index.to_string())? {
+            seen.insert(&path.target);
             placed.push(Placed {
                target: path.target.clone(),
                source,
@@ -217,6 +219,11 @@ impl Build {
       let real = source
          .strip_prefix(&self.store_dir)
          .ok()
+         .filter(|relative| {
+            !relative
+               .components()
+               .any(|part| matches!(part, Component::ParentDir))
+         })
          .map(|relative| self.real_store_dir.join(relative));
 
       let found = real
@@ -278,6 +285,7 @@ impl Build {
             [
                "/etc/ssl/certs/ca-certificates.crt",
                "/nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt",
+               "/etc/ssl/cert.pem",
             ]
             .map(PathBuf::from),
          );
@@ -438,4 +446,133 @@ struct SandboxFile<'sandbox> {
    #[serde(skip_serializing_if = "Option::is_none")]
    ca_file:     Option<&'sandbox Path>,
    clock_nanos: u64,
+}
+
+#[cfg(test)]
+mod tests {
+   use std::{
+      collections::BTreeMap,
+      env,
+      fs,
+      ops::Deref,
+      path::{
+         Path,
+         PathBuf,
+      },
+      process,
+      sync::atomic::{
+         AtomicU64,
+         Ordering,
+      },
+   };
+
+   use misstep::Result;
+
+   use crate::request::{
+      AbsolutePath,
+      Build,
+      SandboxPath,
+      System,
+      Version,
+   };
+
+   static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
+
+   struct TestDir(PathBuf);
+
+   impl TestDir {
+      fn new(name: &str) -> Self {
+         let sequence = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+         Self(env::temp_dir().join(format!("boma-request-{name}-{}-{sequence}", process::id())))
+      }
+   }
+
+   impl Deref for TestDir {
+      type Target = Path;
+
+      fn deref(&self) -> &Path {
+         &self.0
+      }
+   }
+
+   impl Drop for TestDir {
+      fn drop(&mut self) {
+         let _gone = fs::remove_dir_all(&self.0);
+      }
+   }
+
+   fn test_build(root: &Path) -> Build {
+      Build {
+         _version:           Version,
+         env:                BTreeMap::new(),
+         top_tmp_dir:        root.join("top"),
+         tmp_dir:            root.join("tmp"),
+         tmp_dir_in_sandbox: PathBuf::from("/sandbox"),
+         store_dir:          root.join("store"),
+         real_store_dir:     root.join("real-store"),
+         system:             System::X86_64,
+      }
+   }
+
+   #[test]
+   fn parses_sandbox_paths() -> Result<()> {
+      let path = "/nix/store/example".parse::<AbsolutePath>()?;
+      assert_eq!(&*path, Path::new("/nix/store/example"));
+      assert!("relative/path".parse::<AbsolutePath>().is_err());
+      assert!("".parse::<AbsolutePath>().is_err());
+
+      let path = "/guest=/host/source?".parse::<SandboxPath>()?;
+      assert_eq!(&*path.target, Path::new("/guest"));
+      assert_eq!(&*path.source, Path::new("/host/source"));
+      assert!(path.optional);
+
+      let identity = "/host/source".parse::<SandboxPath>()?;
+      assert_eq!(&*identity.target, Path::new("/host/source"));
+      assert_eq!(&*identity.source, Path::new("/host/source"));
+      assert!(!identity.optional);
+      assert!("/guest=relative".parse::<SandboxPath>().is_err());
+      assert!("relative".parse::<SandboxPath>().is_err());
+      Ok(())
+   }
+
+   #[test]
+   fn handles_nullable_attrs_and_optional_staging() -> Result<()> {
+      let root = TestDir::new("request");
+      let mut build = test_build(&root);
+      fs::create_dir_all(&build.tmp_dir)?;
+      let attrs = build.tmp_dir.join(".attrs.json");
+      build.env.insert(
+         String::from("NIX_ATTRS_JSON_FILE"),
+         String::from("/sandbox/.attrs.json"),
+      );
+
+      fs::write(&attrs, r#"{"__impure":null}"#)?;
+      assert!(!build.networked()?);
+
+      fs::write(&attrs, r#"{"__impure":true}"#)?;
+      assert!(build.networked()?);
+
+      fs::create_dir_all(root.join("real-store"))?;
+      let source = build.store_dir.join("present");
+      fs::write(root.join("real-store").join("present"), b"source")?;
+      let target = AbsolutePath(PathBuf::from("/target"));
+      let paths = [
+         SandboxPath {
+            target:   target.clone(),
+            source:   AbsolutePath(root.join("missing")),
+            optional: true,
+         },
+         SandboxPath {
+            target,
+            source: AbsolutePath(source.clone()),
+            optional: false,
+         },
+      ];
+
+      let sandbox = build.stage(&paths, &[], false, false)?;
+      assert_eq!(sandbox.paths.len(), 1);
+      assert_eq!(sandbox.paths[0].source, source);
+
+      Ok(())
+   }
 }
