@@ -1,6 +1,6 @@
-//! Host signal masks, and the signals the Linux guest reports by number.
+//! Host signal masks, parent-death watching, and the signals the Linux guest reports by number.
 
-#![expect(unsafe_code, reason = "libc has no safe signal calls")]
+#![expect(unsafe_code, reason = "libc has no safe signal or kqueue calls")]
 
 use std::{
    io,
@@ -9,6 +9,11 @@ use std::{
    num::{
       NonZeroU8,
       ParseIntError,
+   },
+   os::fd::{
+      AsRawFd as _,
+      FromRawFd as _,
+      OwnedFd,
    },
    ptr,
    str::FromStr,
@@ -127,11 +132,110 @@ impl SignalSet {
    }
 }
 
+/// Watches a process for exit via Darwin's `kqueue` `EVFILT_PROC`.
+pub struct ParentWatch {
+   kqueue: Option<OwnedFd>,
+}
+
+impl ParentWatch {
+   /// Registers an exit watch on this process's current parent.
+   pub fn parent() -> io::Result<Self> {
+      // SAFETY: getppid has no preconditions and cannot fail.
+      let parent = unsafe { libc::getppid() };
+      if parent <= 1 {
+         return Ok(Self { kqueue: None });
+      }
+      let watch = Self::for_pid(parent)?;
+      // SAFETY: getppid has no preconditions and cannot fail.
+      if unsafe { libc::getppid() } != parent {
+         return Ok(Self { kqueue: None });
+      }
+      Ok(watch)
+   }
+
+   fn for_pid(pid: libc::pid_t) -> io::Result<Self> {
+      let Ok(ident) = usize::try_from(pid) else {
+         return Ok(Self { kqueue: None });
+      };
+      // SAFETY: kqueue takes no arguments and returns a new fd or -1.
+      let raw = unsafe { libc::kqueue() };
+      if raw < 0 {
+         return Err(io::Error::last_os_error());
+      }
+      // SAFETY: raw is a fresh, owned file descriptor from kqueue.
+      let kqueue = unsafe { OwnedFd::from_raw_fd(raw) };
+      let change = libc::kevent {
+         ident,
+         filter: libc::EVFILT_PROC,
+         flags: libc::EV_ADD | libc::EV_ONESHOT,
+         fflags: libc::NOTE_EXIT,
+         data: 0,
+         udata: ptr::null_mut(),
+      };
+      // SAFETY: kqueue is open and change points to one valid kevent.
+      let registered = unsafe {
+         libc::kevent(
+            kqueue.as_raw_fd(),
+            &raw const change,
+            1,
+            ptr::null_mut(),
+            0,
+            ptr::null(),
+         )
+      };
+      if registered < 0 {
+         let error = io::Error::last_os_error();
+         if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(Self { kqueue: None });
+         }
+         return Err(error);
+      }
+      Ok(Self {
+         kqueue: Some(kqueue),
+      })
+   }
+
+   /// Blocks until the watched process exits.
+   pub fn wait(self) -> io::Result<()> {
+      let Some(kqueue) = self.kqueue else {
+         return Ok(());
+      };
+      let mut event = MaybeUninit::<libc::kevent>::uninit();
+      loop {
+         // SAFETY: kqueue is open and event points to one writable kevent slot.
+         let ready = unsafe {
+            libc::kevent(
+               kqueue.as_raw_fd(),
+               ptr::null(),
+               0,
+               event.as_mut_ptr(),
+               1,
+               ptr::null(),
+            )
+         };
+         if ready > 0 {
+            return Ok(());
+         }
+         let error = io::Error::last_os_error();
+         if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+         }
+      }
+   }
+}
+
 #[cfg(test)]
 mod tests {
-   use std::num::ParseIntError;
+   use std::{
+      io,
+      num::ParseIntError,
+      process::Command,
+   };
 
-   use crate::signals::Signal;
+   use crate::signals::{
+      ParentWatch,
+      Signal,
+   };
 
    #[test]
    fn parses_signals_and_exit_status() -> Result<(), ParseIntError> {
@@ -144,6 +248,18 @@ mod tests {
 
       let max = "255".parse::<Signal>()?;
       assert_eq!(max.exit_status(), u8::MAX);
+      Ok(())
+   }
+
+   #[test]
+   fn parent_watch_detects_sigkill() -> io::Result<()> {
+      let mut child = Command::new("/bin/sleep").arg("60").spawn()?;
+      let pid = libc::pid_t::try_from(child.id())
+         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+      let watch = ParentWatch::for_pid(pid)?;
+      child.kill()?;
+      let _status = child.wait()?;
+      watch.wait()?;
       Ok(())
    }
 }

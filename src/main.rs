@@ -216,6 +216,21 @@ fn forward_signals(events: Sender<Event>) -> Result<()> {
    Ok(())
 }
 
+/// Stops the guest if the parent process exits, covering `SIGKILL` where macOS
+/// delivers no death signal to children.
+fn watch_parent(events: Sender<Event>) -> Result<()> {
+   let watch = signals::ParentWatch::parent().context("watching parent process")?;
+   thread::Builder::new()
+      .name("parent-watch".to_owned())
+      .spawn(move || {
+         if watch.wait().is_ok() {
+            let _gone = events.send(Event::ParentExited);
+         }
+      })
+      .context("spawning parent watcher")?;
+   Ok(())
+}
+
 /// The guest's sparse swap disk in the build's top directory, removed once
 /// the guest is gone since `--keep-failed` would otherwise keep it.
 struct Scratch(PathBuf);
@@ -452,6 +467,7 @@ fn run() -> Result<Outcome, Failure> {
 
    let (events, received) = mpsc::channel();
    forward_signals(events.clone()).map_err(Failure::Setup)?;
+   watch_parent(events.clone()).map_err(Failure::Setup)?;
 
    Ready::prepare(arguments)
       .map_err(Failure::Setup)?

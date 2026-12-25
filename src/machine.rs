@@ -245,6 +245,7 @@ pub enum Event {
    Message(u64, Result<Message>),
    Stopped(Option<FrameworkError>),
    Interrupted(i32),
+   ParentExited,
 }
 
 /// A guest network device's hardware address.
@@ -662,10 +663,18 @@ impl Prepared {
       events: &Sender<Event>,
       received: &Receiver<Event>,
    ) -> Result<Outcome, Failure> {
-      if let Ok(Event::Interrupted(signal)) = received.try_recv() {
-         return Err(Failure::Setup(Report::msg(format!(
-            "stopped the machine on signal {signal}"
-         ))));
+      match received.try_recv() {
+         Ok(Event::Interrupted(signal)) => {
+            return Err(Failure::Setup(Report::msg(format!(
+               "stopped the machine on signal {signal}"
+            ))));
+         },
+         Ok(Event::ParentExited) => {
+            return Err(Failure::Setup(report!(
+               "stopped the machine after parent exited"
+            )));
+         },
+         _ => {},
       }
 
       let queue = DispatchQueue::new("machine", None);
@@ -842,6 +851,10 @@ fn wait(
          Event::Interrupted(signal) => {
             halt(queue, machine, received, started);
             bail!("stopped the machine on signal {signal}");
+         },
+         Event::ParentExited => {
+            halt(queue, machine, received, started);
+            bail!("stopped the machine after parent exited");
          },
       }
    };
